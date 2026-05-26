@@ -28,6 +28,7 @@ $parser->addFlag("annotation_only", "Performs only a reannotation of the already
 $parser->addFlag("no_dragen", "Do not use Illumina DRAGEN calls from NovaSeq X or Dragen server.");
 $parser->addFlag("no_sync", "Skip syncing annotation databases and genomes to the local tmp folder (Needed only when starting many short-running jobs in parallel).");
 $parser->addFlag("no_splice", "Skip SpliceAI scoring of variants that are not precalculated.");
+$parser->addFlag("skip_variant_annotation", "Skip annotation-dependent downstream steps for small variants and SVs. Useful for unsupported builds such as T2T-CHM13.");
 $parser->addFlag("no_circos", "Skip Circos plot generation.");
 $parser->addFlag("no_qc", "Skip calculation of QC metrics.");
 $parser->addFlag("force_qc", "Calculate fastq and mapping QC metrics even if they are already available.");
@@ -69,6 +70,11 @@ if ($roi!="")
 if ($no_qc && $force_qc)
 {
 	trigger_error("Flags 'no_qc' and 'force_qc' cannot be used at the same time.", E_USER_ERROR);
+}
+
+if ($annotation_only && $skip_variant_annotation)
+{
+	trigger_error("Flags 'annotation_only' and 'skip_variant_annotation' cannot be used at the same time.", E_USER_ERROR);
 }
 
 //handle somatic flag
@@ -792,36 +798,43 @@ if (in_array("vc", $steps))
 		check_genome_build($vcffile, $build);
 	}
 
-	//annotation
-	$args = [];
-	$args[] = "-out_name ".$name;
-	$args[] = "-out_folder ".$folder;
-	$args[] = "-system ".$system;
-	$args[] = "--log ".$parser->getLogFile();
-	$args[] = "-threads ".$threads;
-	if($rna_sample != "") $args[] = "-rna_sample ".$rna_sample;
-	if ($no_splice) $args[] = "-no_splice";
-	$parser->execTool("Tools/annotate.php", implode(" ", $args));
-
-	//check for truncated output
-	if ($is_wgs) $parser->execTool("Tools/check_for_missing_chromosomes.php", "-in {$vcffile_annotated} -max_missing_perc 5");
-		
-	//ROH detection
-	if ($is_wes || $is_wgs)
+	if ($skip_variant_annotation)
 	{
-		$in_files = [];
-		$in_files[] = $folder;
-		$in_files[] = repository_basedir()."/data/gene_lists/genes.bed";
-		$in_files[] = repository_basedir()."/data/misc/roh_exclude_regions.bed";
+		trigger_error("Skipping small-variant annotation, ROH detection, and variant QC generation.", E_USER_NOTICE);
+	}
+	else
+	{
+		//annotation
 		$args = [];
-		$args[] = "-in $vcffile_annotated";
-		$args[] = "-out $rohfile";
-		$args[] = "-var_af_keys gnomADg_AF";
-		$args[] = "-exclude ".repository_basedir()."/data/misc/roh_exclude_regions.bed";
-		$omim_file = get_path("data_folder")."/dbs/OMIM/omim.bed"; //optional because of license
-		if (file_exists($omim_file)) $in_files[] = $omim_file;
-		$args[] = "-annotate ".repository_basedir()."/data/gene_lists/genes.bed ".(file_exists($omim_file) ? $omim_file : "");
-		$parser->execApptainer("ngs-bits", "RohHunter", implode(" ", $args), $in_files);
+		$args[] = "-out_name ".$name;
+		$args[] = "-out_folder ".$folder;
+		$args[] = "-system ".$system;
+		$args[] = "--log ".$parser->getLogFile();
+		$args[] = "-threads ".$threads;
+		if($rna_sample != "") $args[] = "-rna_sample ".$rna_sample;
+		if ($no_splice) $args[] = "-no_splice";
+		$parser->execTool("Tools/annotate.php", implode(" ", $args));
+
+		//check for truncated output
+		if ($is_wgs) $parser->execTool("Tools/check_for_missing_chromosomes.php", "-in {$vcffile_annotated} -max_missing_perc 5");
+		
+		//ROH detection
+		if ($is_wes || $is_wgs)
+		{
+			$in_files = [];
+			$in_files[] = $folder;
+			$in_files[] = repository_basedir()."/data/gene_lists/genes.bed";
+			$in_files[] = repository_basedir()."/data/misc/roh_exclude_regions.bed";
+			$args = [];
+			$args[] = "-in $vcffile_annotated";
+			$args[] = "-out $rohfile";
+			$args[] = "-var_af_keys gnomADg_AF";
+			$args[] = "-exclude ".repository_basedir()."/data/misc/roh_exclude_regions.bed";
+			$omim_file = get_path("data_folder")."/dbs/OMIM/omim.bed"; //optional because of license
+			if (file_exists($omim_file)) $in_files[] = $omim_file;
+			$args[] = "-annotate ".repository_basedir()."/data/gene_lists/genes.bed ".(file_exists($omim_file) ? $omim_file : "");
+			$parser->execApptainer("ngs-bits", "RohHunter", implode(" ", $args), $in_files);
+		}
 	}
 
 	//PRS calculation 
@@ -1104,129 +1117,136 @@ if (in_array("sv", $steps))
 	}
 
 
-	//add gene info annotation
-	if (db_is_enabled("NGSD"))
+	if ($skip_variant_annotation)
 	{
-		$parser->execApptainer("ngs-bits", "BedpeGeneAnnotation", "-in $bedpe_out -out $bedpe_out -add_simple_gene_names", [$folder]);
-	}
-
-	//add NGSD counts from flat file
-	$ngsd_annotation_folder = get_path("data_folder")."/dbs/NGSD/";
-	$ngsd_sv_files = array("sv_deletion.bedpe.gz", "sv_duplication.bedpe.gz", "sv_insertion.bedpe.gz", "sv_inversion.bedpe.gz", "sv_translocation.bedpe.gz");
-	$db_file_dates = array();
-
-	// check file existance
-	$all_files_available = file_exists($ngsd_annotation_folder."sv_breakpoint_density.igv");
-	foreach ($ngsd_sv_files as $filename) 
-	{
-		if(!(file_exists($ngsd_annotation_folder.$filename) && file_exists($ngsd_annotation_folder.$filename.".tbi")))
-		{
-			$all_files_available = false;
-			break;
-		}
-	}
-	if ($all_files_available)
-	{
-		// store flat file modification date to detect changes during annotation 
-		foreach ($ngsd_sv_files as $filename)
-		{
-			$db_file_dates[$filename] = filemtime($ngsd_annotation_folder.$filename);
-			if ($db_file_dates[$filename] == false)
-			{
-				trigger_error("Cannot get modification date of '".$ngsd_annotation_folder.$filename."'!",E_USER_ERROR);
-			}
-		}
-		
-		//perform annotation
-		$args = array(
-			"-in $bedpe_out",
-			"-out $bedpe_out",
-			"-processing_system ".$sys["name_short"],
-			"-ann_folder $ngsd_annotation_folder",
-		);
-		if (db_is_enabled("NGSD"))
-		{
-			$db = DB::getInstance("NGSD", false);
-			$ps_id = get_processed_sample_id($db, $name, false);
-
-			if ($ps_id != -1)
-			{
-				$args[] = "-ps_name $name";
-			}
-			else 
-			{
-				trigger_error("No processed sample ID found for sample ".$name.", skipping count annotation by disease group!", E_USER_WARNING);
-			}
-		}
-
-		$parser->execApptainer("ngs-bits", "BedpeAnnotateCounts", implode(" ", $args), [$folder, $ngsd_annotation_folder]);
-
-		$sys_specific_density_file = $ngsd_annotation_folder."sv_breakpoint_density_".$sys["name_short"].".igv";
-		if (file_exists($sys_specific_density_file))
-		{
-			$parser->execApptainer("ngs-bits", "BedpeAnnotateBreakpointDensity", "-in {$bedpe_out} -out {$bedpe_out} -density {$ngsd_annotation_folder}sv_breakpoint_density.igv -density_sys {$sys_specific_density_file}", [$folder, $ngsd_annotation_folder]);
-		}
-		else
-		{
-			$parser->execApptainer("ngs-bits", "BedpeAnnotateBreakpointDensity", "-in {$bedpe_out} -out {$bedpe_out} -density {$ngsd_annotation_folder}sv_breakpoint_density.igv", [$folder, $ngsd_annotation_folder]);
-		}
-		
-		// check if files changed during annotation
-		foreach ($ngsd_sv_files as $filename)
-		{
-			if ($db_file_dates[$filename] != filemtime($ngsd_annotation_folder.$filename))
-			{
-				trigger_error("Annotation file '".$ngsd_annotation_folder.$filename."' has changed during annotation!",E_USER_ERROR);
-			}
-		}
-
-		//annotate class 4 and 5 pathogenic SVs	
-		if (db_is_enabled("NGSD"))
-		{
-			$parser->execApptainer("ngs-bits", "NGSDAnnotateSV", "-in {$bedpe_out} -out {$bedpe_out}", [$folder]);
-		}
+		trigger_error("Skipping SV annotation and SV database overlays.", E_USER_NOTICE);
 	}
 	else
 	{
-		trigger_error("Cannot annotate NGSD counts! At least one required file in '{$ngsd_annotation_folder}' is missing!", E_USER_WARNING);
-	}
-	
-
-	//add optional OMIM annotation
-
-	$omim_file = get_path("data_folder")."/dbs/OMIM/omim.bed"; 
-	if(file_exists($omim_file))//OMIM annotation (optional because of license)
-	{
-		$parser->execApptainer("ngs-bits", "BedpeAnnotateFromBed", "-in $bedpe_out -out $bedpe_out -bed $omim_file -url_decode -replace_underscore -col_name OMIM", [$folder, $omim_file]);
-	}
-
-	//add CNV overlap annotation
-	if (file_exists($cnvfile))
-	{
-		$parser->execApptainer("ngs-bits", "BedpeAnnotateCnvOverlap", "-in $bedpe_out -out $bedpe_out -cnv $cnvfile", [$folder]);
-	}
-
-	//update sample entry 
-	if (db_is_enabled("NGSD"))
-	{
-		$bedpe_content = Matrix::fromTSV($bedpe_out);
-		$old_comments = $bedpe_content->getComments();
-		$new_comments = array();
-		foreach ($old_comments as $line) 
+		//add gene info annotation
+		if (db_is_enabled("NGSD"))
 		{
-			if(starts_with($line, "#SAMPLE="))
+			$parser->execApptainer("ngs-bits", "BedpeGeneAnnotation", "-in $bedpe_out -out $bedpe_out -add_simple_gene_names", [$folder]);
+		}
+
+		//add NGSD counts from flat file
+		$ngsd_annotation_folder = get_path("data_folder")."/dbs/NGSD/";
+		$ngsd_sv_files = array("sv_deletion.bedpe.gz", "sv_duplication.bedpe.gz", "sv_insertion.bedpe.gz", "sv_inversion.bedpe.gz", "sv_translocation.bedpe.gz");
+		$db_file_dates = array();
+
+		// check file existance
+		$all_files_available = file_exists($ngsd_annotation_folder."sv_breakpoint_density.igv");
+		foreach ($ngsd_sv_files as $filename) 
+		{
+			if(!(file_exists($ngsd_annotation_folder.$filename) && file_exists($ngsd_annotation_folder.$filename.".tbi")))
 			{
-				//replace SAMPLE line with updated entry from NGSD
-				$new_comments[] = gsvar_sample_header($name, array("DiseaseStatus"=>"Affected"), "#", "\n"); 
+				$all_files_available = false;
+				break;
+			}
+		}
+		if ($all_files_available)
+		{
+			// store flat file modification date to detect changes during annotation 
+			foreach ($ngsd_sv_files as $filename)
+			{
+				$db_file_dates[$filename] = filemtime($ngsd_annotation_folder.$filename);
+				if ($db_file_dates[$filename] == false)
+				{
+					trigger_error("Cannot get modification date of '".$ngsd_annotation_folder.$filename."'!",E_USER_ERROR);
+				}
+			}
+			
+			//perform annotation
+			$args = array(
+				"-in $bedpe_out",
+				"-out $bedpe_out",
+				"-processing_system ".$sys["name_short"],
+				"-ann_folder $ngsd_annotation_folder",
+			);
+			if (db_is_enabled("NGSD"))
+			{
+				$db = DB::getInstance("NGSD", false);
+				$ps_id = get_processed_sample_id($db, $name, false);
+
+				if ($ps_id != -1)
+				{
+					$args[] = "-ps_name $name";
+				}
+				else 
+				{
+					trigger_error("No processed sample ID found for sample ".$name.", skipping count annotation by disease group!", E_USER_WARNING);
+				}
+			}
+
+			$parser->execApptainer("ngs-bits", "BedpeAnnotateCounts", implode(" ", $args), [$folder, $ngsd_annotation_folder]);
+
+			$sys_specific_density_file = $ngsd_annotation_folder."sv_breakpoint_density_".$sys["name_short"].".igv";
+			if (file_exists($sys_specific_density_file))
+			{
+				$parser->execApptainer("ngs-bits", "BedpeAnnotateBreakpointDensity", "-in {$bedpe_out} -out {$bedpe_out} -density {$ngsd_annotation_folder}sv_breakpoint_density.igv -density_sys {$sys_specific_density_file}", [$folder, $ngsd_annotation_folder]);
 			}
 			else
 			{
-				//keep old line
-				$new_comments[] = $line;
+				$parser->execApptainer("ngs-bits", "BedpeAnnotateBreakpointDensity", "-in {$bedpe_out} -out {$bedpe_out} -density {$ngsd_annotation_folder}sv_breakpoint_density.igv", [$folder, $ngsd_annotation_folder]);
+			}
+			
+			// check if files changed during annotation
+			foreach ($ngsd_sv_files as $filename)
+			{
+				if ($db_file_dates[$filename] != filemtime($ngsd_annotation_folder.$filename))
+				{
+					trigger_error("Annotation file '".$ngsd_annotation_folder.$filename."' has changed during annotation!",E_USER_ERROR);
+				}
+			}
+
+			//annotate class 4 and 5 pathogenic SVs	
+			if (db_is_enabled("NGSD"))
+			{
+				$parser->execApptainer("ngs-bits", "NGSDAnnotateSV", "-in {$bedpe_out} -out {$bedpe_out}", [$folder]);
 			}
 		}
-		$bedpe_content->setComments($new_comments);
-		$bedpe_content->toTSV(($bedpe_out));
+		else
+		{
+			trigger_error("Cannot annotate NGSD counts! At least one required file in '{$ngsd_annotation_folder}' is missing!", E_USER_WARNING);
+		}
+		
+
+		//add optional OMIM annotation
+
+		$omim_file = get_path("data_folder")."/dbs/OMIM/omim.bed"; 
+		if(file_exists($omim_file))//OMIM annotation (optional because of license)
+		{
+			$parser->execApptainer("ngs-bits", "BedpeAnnotateFromBed", "-in $bedpe_out -out $bedpe_out -bed $omim_file -url_decode -replace_underscore -col_name OMIM", [$folder, $omim_file]);
+		}
+
+		//add CNV overlap annotation
+		if (file_exists($cnvfile))
+		{
+			$parser->execApptainer("ngs-bits", "BedpeAnnotateCnvOverlap", "-in $bedpe_out -out $bedpe_out -cnv $cnvfile", [$folder]);
+		}
+
+		//update sample entry 
+		if (db_is_enabled("NGSD"))
+		{
+			$bedpe_content = Matrix::fromTSV($bedpe_out);
+			$old_comments = $bedpe_content->getComments();
+			$new_comments = array();
+			foreach ($old_comments as $line) 
+			{
+				if(starts_with($line, "#SAMPLE="))
+				{
+					//replace SAMPLE line with updated entry from NGSD
+					$new_comments[] = gsvar_sample_header($name, array("DiseaseStatus"=>"Affected"), "#", "\n"); 
+				}
+				else
+				{
+					//keep old line
+					$new_comments[] = $line;
+				}
+			}
+			$bedpe_content->setComments($new_comments);
+			$bedpe_content->toTSV(($bedpe_out));
+		}
 	}
 	
 	//check for truncated output

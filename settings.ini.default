@@ -5,8 +5,8 @@
 ;only adapting the NGSD database credentials is necessary.
 
 [tools]
-interop = /mnt/storage2/megSAP/tools/interop-1.2.4-Linux-GNU/bin/summary
-dorado = /mnt/storage2/megSAP/tools/dorado-1.4.0-linux-x64/bin/dorado
+interop = [path]/interop-1.2.4-Linux-GNU/bin/summary
+dorado = [path]/dorado-1.4.0-linux-x64/bin/dorado
 ngs-bits_local =
 
 [tools-data]
